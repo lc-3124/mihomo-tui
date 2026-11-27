@@ -331,6 +331,20 @@ void test_dns_fix() {
         "dns:\n  nameserver: ['https://doh.pub/dns-query']\n");
     CHECK(cfg::fix_dns_servers(custom, {"202.199.98.1"}));
     CHECK(cfg::join_lines(custom).find("nameserver: [202.199.98.1]") != std::string::npos);
+
+    // 块式序列与键同缩进也是合法 YAML（真实配置常见写法），必须识别。
+    auto same_indent = cfg::split_lines(
+        "dns:\n"
+        "  nameserver:\n"
+        "  - https://doh.pub/dns-query\n"
+        "  - https://dns.alidns.com/dns-query\n"
+        "  fallback: [223.6.6.6]\n");
+    CHECK(cfg::dns_needs_fix(same_indent));
+    CHECK(cfg::fix_dns_servers(same_indent));
+    const std::string same_indent_out = cfg::join_lines(same_indent);
+    CHECK(same_indent_out.find("https://") == std::string::npos);
+    CHECK(same_indent_out.find("fallback: [223.6.6.6]") != std::string::npos);
+    CHECK(!cfg::dns_needs_fix(same_indent));
 }
 
 void test_flow_compat() {
