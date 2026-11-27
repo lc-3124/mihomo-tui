@@ -3,6 +3,7 @@
 #include "dns.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -343,6 +344,18 @@ bool tcp_reachable(const std::string& ip, int port, int timeout_ms) {
     if (fd < 0) return false;
     ::close(fd);
     return true;
+}
+
+int tcp_connect_ms(const std::string& ip, int port, int timeout_ms) {
+    if (port <= 0 || port > 65535) return -1;
+    const auto start = std::chrono::steady_clock::now();
+    int        fd    = connect_tcp(ip, port, timeout_ms);
+    if (fd < 0) return -1;
+    ::close(fd);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+    return static_cast<int>(ms);
 }
 
 } // namespace mihomo

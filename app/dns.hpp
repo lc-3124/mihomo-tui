@@ -53,6 +53,15 @@ DnsAnswers resolve_a_all_tcp(const std::string& host,
 /** @brief 对 (ip, port) 做一次带超时的 TCP connect。 */
 bool tcp_reachable(const std::string& ip, int port, int timeout_ms = 600);
 
+/**
+ * @brief 对 (ip, port) 做一次 TCP connect，返回握手耗时（毫秒）。
+ *
+ * 用来给候选 DNS 排序：同一组内置解析器在不同网络里快慢差很多
+ * （校园网里本地 DNS 是 0ms、223.6.6.6 要 1s 多），按实测延迟排序
+ * 能避免每次解析都先等一轮慢服务器。失败返回 -1。
+ */
+int tcp_connect_ms(const std::string& ip, int port, int timeout_ms = 400);
+
 } // namespace mihomo
 
 #endif // MIHOMO_DNS_HPP

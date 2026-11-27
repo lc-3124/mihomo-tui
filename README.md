@@ -171,10 +171,13 @@ mihomo-tui --use URL --insecure          # 跳过证书校验（自签名订阅�
 - 如果一台解析器超时/无应答，本次会拉黑它，避免每个域名都白等一轮。
 - 候选 IP 全都不通时仍然钉第一个（节点可能只是暂时抖动；留域名反而一定解析失败）。
 - **DNS 也一起修**：`nameserver` / `fallback` / `proxy-server-nameserver` /
-  `default-nameserver` 里只要全是 DoH/域名、没有一个 IP 字面量，就换成本机可用的
-  `223.6.6.6 / 119.28.28.28 / 114.114.114.114 / 180.76.76.76`，保留 `fake-ip`、
-  `fake-ip-filter`、`fallback-filter` 等其它设置。订阅自带不可达 DoH 时，症状是
-  「github/google 能上，但 baidu/bilibili 全部 connection reset / dns resolve failed」，
+  `default-nameserver` / `direct-nameserver` 里只要全是 DoH/域名、没有一个 IP
+  字面量，就换成本机可用的 UDP DNS，保留 `fake-ip`、`fake-ip-filter`、
+  `fallback-filter` 等其它设置。`nameserver-policy` 里没有 `#代理组` 后缀的
+  直连 DoH 同样会被换掉（`rcode://`、`dhcp://`、IP 字面量、带 `#组名` 的条目
+  保持原样）。候选服务器会先按 TCP/53 实测延迟排序，慢的 / 不可达的排后面。
+  订阅自带不可达 DoH 时，症状是「github/google 能上，但 baidu/bilibili 全部
+  connection reset / dns resolve failed」，解析到 10.x 的内网域名也一起挂，
   或者 SSH/长连接卡在 banner exchange。
 
 `--dns <ip[,ip]>` 可覆盖解析服务器；`MIHOMO_TUI_DNS` 环境变量同效。

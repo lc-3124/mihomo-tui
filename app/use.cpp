@@ -491,7 +491,9 @@ DnsView inspect_dns_key(const std::vector<std::string>& lines, std::string_view 
         } else if (rest.empty()) {
             for (std::size_t j = i + 1; j < dns_end; ++j) {
                 auto sub = analyze(lines[j]);
-                if (sub.indent <= info.indent) break;
+                // YAML 允许块式序列与键同缩进（`nameserver:` 下一行直接 `- x`），
+                // 只有比键更浅才表示列表结束。
+                if (sub.indent < info.indent) break;
                 if (!starts_with(sub.text, "-")) break;
                 std::string value = unquote(trim(sub.text.substr(1)));
                 if (value.empty()) continue;
@@ -513,15 +515,10 @@ bool has_plain_ip(const std::vector<std::string>& values) {
     return false;
 }
 
-const std::vector<std::string>& local_dns_servers() {
-    static const std::vector<std::string> kServers = {
-        "223.6.6.6", "119.28.28.28", "114.114.114.114", "180.76.76.76"};
-    return kServers;
-}
-
 const std::vector<std::string_view>& dns_list_keys() {
     static const std::vector<std::string_view> kKeys = {
-        "nameserver", "fallback", "proxy-server-nameserver", "default-nameserver"};
+        "nameserver", "fallback", "proxy-server-nameserver", "default-nameserver",
+        "direct-nameserver"};
     return kKeys;
 }
 
@@ -532,8 +529,8 @@ bool view_needs_fix(const DnsView& view) {
 }
 
 bool rewrite_dns_list(std::vector<std::string>& lines, const DnsView& view,
-                      std::string_view key) {
-    const auto& servers = local_dns_servers();
+                      std::string_view key, const std::vector<std::string>& servers) {
+    if (servers.empty()) return false;
 
     if (view.inline_form) {
         std::string indent(static_cast<std::size_t>(view.ns_indent), ' ');
@@ -567,22 +564,203 @@ bool rewrite_dns_list(std::vector<std::string>& lines, const DnsView& view,
     return true;
 }
 
+//-- dns.nameserver-policy ------------------------------------------------
+//
+// 策略是一个「域名 / rule-set → 服务器或服务器列表」的映射，键本身可能
+// 带冒号（`rule-set:cn:`），所以不能按第一个冒号切。
+
+bool is_doh_like(std::string_view value) {
+    return starts_with(value, "https://") || starts_with(value, "http://")
+        || starts_with(value, "tls://") || starts_with(value, "quic://")
+        || starts_with(value, "h3://");
+}
+
+// 特殊指令与「带 #代理组 的 DoH」都不受本机网络封 DoH 的影响，保持原样。
+bool policy_value_ok(std::string_view raw) {
+    const std::string value = unquote(raw);
+    if (is_ipv4(value)) return true;
+    if (value.find('#') != std::string::npos) return true;
+    if (starts_with(value, "rcode://") || starts_with(value, "dhcp://") || value == "system")
+        return true;
+    return !is_doh_like(value);
+}
+
+struct PolicyEntry {
+    std::size_t              key_line    = kNoLine;
+    std::size_t              key_indent  = 0;
+    bool                     inline_form = false;
+    std::vector<std::size_t> item_lines;
+    std::vector<std::string> values;
+};
+
+// YAML 映射分隔符：引号外、后面是空白或行尾的 ':'。
+std::size_t mapping_sep(std::string_view text) {
+    char quote = 0;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (quote) {
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (c == ':' && (i + 1 == text.size() || text[i + 1] == ' ' || text[i + 1] == '\t'))
+            return i;
+    }
+    return std::string_view::npos;
+}
+
+std::vector<PolicyEntry> scan_dns_policy(const std::vector<std::string>& lines) {
+    std::vector<PolicyEntry> out;
+
+    std::size_t dns_start = kNoLine;
+    std::size_t dns_end   = lines.size();
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const auto info = analyze(lines[i]);
+        if (info.indent == 0 && info.text == "dns:") { dns_start = i; break; }
+    }
+    if (dns_start == kNoLine) return out;
+    for (std::size_t i = dns_start + 1; i < lines.size(); ++i) {
+        if (analyze(lines[i]).indent == 0) { dns_end = i; break; }
+    }
+
+    std::size_t policy_line   = kNoLine;
+    std::size_t policy_indent = 0;
+    for (std::size_t i = dns_start + 1; i < dns_end; ++i) {
+        const auto        info = analyze(lines[i]);
+        const std::size_t sep  = mapping_sep(info.text);
+        if (sep == std::string_view::npos) continue;
+        if (trim(info.text.substr(0, sep)) != "nameserver-policy") continue;
+        policy_line   = i;
+        policy_indent = static_cast<std::size_t>(info.indent);
+        break;
+    }
+    if (policy_line == kNoLine) return out;
+
+    for (std::size_t i = policy_line + 1; i < dns_end; ++i) {
+        const auto info = analyze(lines[i]);
+        if (info.text.empty() || info.text.front() == '#') continue;
+        if (info.indent <= static_cast<int>(policy_indent)) break;
+        if (starts_with(info.text, "-")) continue; // 属于上一项的列表值
+
+        const std::size_t sep = mapping_sep(info.text);
+        if (sep == std::string_view::npos) continue;
+
+        PolicyEntry        entry;
+        entry.key_line   = i;
+        entry.key_indent = static_cast<std::size_t>(info.indent);
+
+        const std::string_view rest = trim(info.text.substr(sep + 1));
+        if (!rest.empty() && rest.front() == '[') {
+            entry.inline_form = true;
+            entry.values      = split_inline_list(rest);
+        } else if (rest.empty()) {
+            for (std::size_t j = i + 1; j < dns_end; ++j) {
+                const auto sub = analyze(lines[j]);
+                // 与 inspect_dns_key 一致：同缩进的块式序列也是合法的。
+                if (sub.indent < info.indent) break;
+                if (!starts_with(sub.text, "-")) break;
+                std::string value = unquote(trim(sub.text.substr(1)));
+                if (value.empty()) continue;
+                entry.item_lines.push_back(j);
+                entry.values.push_back(std::move(value));
+            }
+        } else {
+            entry.values.push_back(unquote(rest));
+        }
+        if (!entry.values.empty()) out.push_back(std::move(entry));
+    }
+    return out;
+}
+
+bool policy_needs_fix(const PolicyEntry& entry) {
+    bool any_doh = false;
+    for (const auto& value : entry.values) {
+        if (value.empty()) continue;
+        if (policy_value_ok(value)) return false;
+        any_doh = true;
+    }
+    return any_doh;
+}
+
+// 原地替换，不增删行：这样多个策略项的行号不会互相失效。
+void rewrite_policy_entry(std::vector<std::string>& lines, const PolicyEntry& entry,
+                          const std::vector<std::string>& servers) {
+    if (servers.empty() || entry.values.empty()) return;
+
+    auto pick = [&](std::size_t i) -> const std::string& {
+        return servers[i % servers.size()];
+    };
+
+    const auto        info = analyze(lines[entry.key_line]);
+    const std::size_t sep  = mapping_sep(info.text);
+    if (sep == std::string_view::npos) return;
+    const std::string key    = std::string(trim(info.text.substr(0, sep)));
+    const std::string indent(entry.key_indent, ' ');
+
+    if (entry.inline_form) {
+        std::string line = indent + key + ": [";
+        for (std::size_t i = 0; i < entry.values.size(); ++i) {
+            if (i) line += ", ";
+            line += pick(i);
+        }
+        line += "]";
+        lines[entry.key_line] = std::move(line);
+        return;
+    }
+
+    if (!entry.item_lines.empty()) {
+        for (std::size_t i = 0; i < entry.item_lines.size(); ++i) {
+            const std::size_t line_no = entry.item_lines[i];
+            const std::string item_indent(static_cast<std::size_t>(analyze(lines[line_no]).indent), ' ');
+            lines[line_no] = item_indent + "- " + pick(i);
+        }
+        return;
+    }
+
+    lines[entry.key_line] = indent + key + ": " + pick(0);
+}
+
+bool fix_dns_policy(std::vector<std::string>& lines, const std::vector<std::string>& servers) {
+    bool changed = false;
+    for (const auto& entry : scan_dns_policy(lines)) {
+        if (!policy_needs_fix(entry)) continue;
+        rewrite_policy_entry(lines, entry, servers);
+        changed = true;
+    }
+    return changed;
+}
+
 } // namespace
+
+const std::vector<std::string>& builtin_dns_servers() {
+    static const std::vector<std::string> kServers = {
+        "223.6.6.6", "119.28.28.28", "114.114.114.114", "180.76.76.76"};
+    return kServers;
+}
 
 bool dns_needs_fix(const std::vector<std::string>& lines) {
     for (auto key : dns_list_keys())
         if (view_needs_fix(inspect_dns_key(lines, key))) return true;
+    for (const auto& entry : scan_dns_policy(lines))
+        if (policy_needs_fix(entry)) return true;
     return false;
 }
 
-bool fix_dns_servers(std::vector<std::string>& lines) {
-    bool changed = false;
+bool fix_dns_servers(std::vector<std::string>& lines,
+                     const std::vector<std::string>& servers) {
+    const auto& targets = servers.empty() ? builtin_dns_servers() : servers;
+    bool        changed = false;
     for (auto key : dns_list_keys()) {
         // 每次重新 inspect：前面的改写可能移动行号。
         auto view = inspect_dns_key(lines, key);
         if (!view_needs_fix(view)) continue;
-        changed |= rewrite_dns_list(lines, view, key);
+        changed |= rewrite_dns_list(lines, view, key, targets);
     }
+    // 策略项只做原地替换，放在列表改写之后也不会让行号失效。
+    changed |= fix_dns_policy(lines, targets);
     return changed;
 }
 
@@ -990,7 +1168,24 @@ int run_use(const UseOptions& options, std::ostream& out) {
             return ips.front();
         };
 
-        const bool dns_fixed = cfg::fix_dns_servers(lines);
+        // DNS 候选按本机实测延迟排序：不同网络里同一组服务器的快慢差很多
+        // （校园网里本地 DNS 是 0ms、223.6.6.6 要 1s 多）。慢的 / 不可达的排后面，
+        // 避免每次解析都先白等一轮超时；全部探测失败时保持原顺序。
+        std::vector<std::string>                 dns_servers = cfg::builtin_dns_servers();
+        std::vector<std::pair<int, std::string>> probed;
+        probed.reserve(dns_servers.size());
+        for (const auto& server : dns_servers)
+            probed.emplace_back(tcp_connect_ms(server, 53, 400), server);
+        std::stable_sort(probed.begin(), probed.end(), [](const auto& a, const auto& b) {
+            const bool ok_a = a.first >= 0;
+            const bool ok_b = b.first >= 0;
+            if (ok_a != ok_b) return ok_a;
+            return a.first < b.first;
+        });
+        dns_servers.clear();
+        for (const auto& entry : probed) dns_servers.push_back(entry.second);
+
+        const bool dns_fixed = cfg::fix_dns_servers(lines, dns_servers);
 
         report = cfg::apply_compat(lines, resolver);
         report.dns_fixed = dns_fixed ? 1 : 0;

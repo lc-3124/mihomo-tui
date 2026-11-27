@@ -278,6 +278,59 @@ void test_dns_fix() {
         "dns:\n  nameserver: ['https://doh.pub/dns-query']\n"
         "proxies:\n  - name: x\n    server: 1.2.3.4\n    client-fingerprint: safari\n");
     CHECK(cfg::config_needs_compat(mixed));
+
+    // direct-nameserver 是直连链路的专用解析器：DoH 同样要修，
+    // 否则「国内站 / 内网域名」会整体 dns resolve failed。
+    auto direct = cfg::split_lines(
+        "dns:\n"
+        "  nameserver: [223.6.6.6]\n"
+        "  direct-nameserver: ['https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query']\n"
+        "proxies: []\n");
+    CHECK(cfg::dns_needs_fix(direct));
+    CHECK(cfg::fix_dns_servers(direct));
+    const std::string direct_out = cfg::join_lines(direct);
+    CHECK(direct_out.find("direct-nameserver: [223.6.6.6") != std::string::npos);
+    CHECK(direct_out.find("https://") == std::string::npos);
+    CHECK(!cfg::dns_needs_fix(direct));
+
+    // nameserver-policy 里的直连 DoH 要修；rcode://、IP、带 #代理组 的保持原样。
+    auto policy = cfg::split_lines(
+        "dns:\n"
+        "  nameserver: [223.6.6.6]\n"
+        "  nameserver-policy:\n"
+        "    rule-set:ads: rcode://success\n"
+        "    rule-set:cn:\n"
+        "    - https://doh.pub/dns-query\n"
+        "    - https://dns.alidns.com/dns-query\n"
+        "    '+.intra.example': 10.0.0.1\n"
+        "    '+.proxied.example': ['https://dns.google/dns-query#节点选择']\n"
+        "proxies: []\n");
+    CHECK(cfg::dns_needs_fix(policy));
+    CHECK(cfg::fix_dns_servers(policy));
+    const std::string policy_out = cfg::join_lines(policy);
+    CHECK(policy_out.find("rcode://success") != std::string::npos);
+    CHECK(policy_out.find("10.0.0.1") != std::string::npos);
+    CHECK(policy_out.find("#节点选择") != std::string::npos);
+    CHECK(policy_out.find("rule-set:cn:") != std::string::npos);
+    CHECK(policy_out.find("- 223.6.6.6") != std::string::npos);
+    CHECK(policy_out.find("https://doh.pub") == std::string::npos);
+    CHECK(!cfg::dns_needs_fix(policy));
+
+    // 只有策略项坏了（列表本身没问题）也要触发兼容修正。
+    auto policy_only = cfg::split_lines(
+        "dns:\n"
+        "  nameserver: [223.6.6.6]\n"
+        "  nameserver-policy:\n"
+        "    rule-set:cn:\n"
+        "    - https://doh.pub/dns-query\n"
+        "proxies:\n  - name: x\n    server: 1.2.3.4\n    client-fingerprint: safari\n");
+    CHECK(cfg::config_needs_compat(policy_only));
+
+    // 显式传入候选列表时用它，而不是内置默认（--use 会按延迟排序后传入）。
+    auto custom = cfg::split_lines(
+        "dns:\n  nameserver: ['https://doh.pub/dns-query']\n");
+    CHECK(cfg::fix_dns_servers(custom, {"202.199.98.1"}));
+    CHECK(cfg::join_lines(custom).find("nameserver: [202.199.98.1]") != std::string::npos);
 }
 
 void test_flow_compat() {

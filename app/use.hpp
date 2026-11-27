@@ -86,18 +86,25 @@ CompatReport apply_compat(std::vector<std::string>& lines, const Resolver& resol
 bool config_needs_compat(const std::vector<std::string>& lines);
 
 /**
- * @brief `dns.nameserver` 是否只有 DoH/域名、没有可用 IP 字面量。
+ * @brief 配置里的 DNS 是否「只写了 DoH/域名、没有可用 IP 字面量」。
  *
- * 订阅常带一组 DoH（有时在当前网络完全不可达），而 DNS 一旦全挂，
- * 所有走 DIRECT 的域名都会 `dns resolve failed`。这种配置需要换 DNS。
+ * 覆盖 `dns.nameserver` / `fallback` / `proxy-server-nameserver` /
+ * `default-nameserver` / `direct-nameserver`，以及 `nameserver-policy`
+ * 里没有 `#代理组` 后缀的直连 DoH（策略项里的 DoH 走直连，
+ * 网络封 DoH 时会让国内站、内网域名整体 `dns resolve failed`）。
  */
 bool dns_needs_fix(const std::vector<std::string>& lines);
 
+/** @brief 内置的 UDP DNS 候选列表（测试与兜底用，顺序固定）。 */
+const std::vector<std::string>& builtin_dns_servers();
+
 /**
- * @brief 把 `dns.nameserver` 换成本机可用的 UDP DNS 列表。
+ * @brief 把上面这些 DoH 换成本机可用的 UDP DNS。
+ * @param servers 候选服务器；为空时用 builtin_dns_servers()。
  * @return true 表示确实改写了。
  */
-bool fix_dns_servers(std::vector<std::string>& lines);
+bool fix_dns_servers(std::vector<std::string>& lines,
+                     const std::vector<std::string>& servers = {});
 
 //-- 文本工具 ---------------------------------------------------------------
 
